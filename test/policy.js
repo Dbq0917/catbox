@@ -1337,6 +1337,305 @@ describe('Policy', { retry: true }, () => {
                 await Promise.all([compare(), compare()]);
             });
 
+            it('generates a new value after drop during a pending generate', async () => {
+
+                let gen = 0;
+                let started;
+                let release;
+
+                const start = new Promise((resolve) => {
+
+                    started = resolve;
+                });
+
+                const gate = new Promise((resolve) => {
+
+                    release = resolve;
+                });
+
+                const rule = {
+                    expiresIn: 1000,
+                    pendingGenerateTimeout: 1000,
+                    generateTimeout: 1000,
+                    generateFunc: async (id) => {
+
+                        const serial = ++gen;
+                        if (serial === 1) {
+                            started();
+                            await gate;
+                        }
+
+                        return { gen: serial };
+                    }
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+
+                const first = policy.get('test');
+                await start;
+
+                await policy.drop('test');
+
+                const second = await policy.get('test');
+                expect(second.gen).to.equal(2);
+
+                release();
+                await first;
+                await Hoek.wait(5);
+
+                const third = await policy.get('test');
+                expect(third.gen).to.equal(2);
+                expect(policy.stats.generates).to.equal(2);
+            });
+
+            it('keeps a manually set value until it expires while generating', async () => {
+
+                let gen = 0;
+                let started;
+                let release;
+
+                const start = new Promise((resolve) => {
+
+                    started = resolve;
+                });
+
+                const gate = new Promise((resolve) => {
+
+                    release = resolve;
+                });
+
+                const rule = {
+                    expiresIn: 1000,
+                    generateTimeout: 1000,
+                    generateFunc: async (id) => {
+
+                        ++gen;
+                        started();
+                        await gate;
+                        return { gen };
+                    }
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+
+                const first = policy.get('test');
+                await start;
+
+                await policy.set('test', 'manual', 1000);
+
+                const second = await policy.get('test');
+                expect(second).to.equal('manual');
+
+                release();
+                await first;
+                await Hoek.wait(5);
+
+                const third = await policy.get('test');
+                expect(third).to.equal('manual');
+                expect(gen).to.equal(1);
+                expect(policy.stats.sets).to.equal(1);
+            });
+
+            it('generates once for many concurrent requests', async () => {
+
+                let gen = 0;
+                const rule = {
+                    expiresIn: 1000,
+                    generateTimeout: 1000,
+                    generateFunc: async (id) => {
+
+                        await Hoek.wait(5);
+                        return { gen: ++gen };
+                    }
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+
+                const values = await Promise.all(Array.from({ length: 200 }, () => policy.get('test')));
+
+                expect(gen).to.equal(1);
+                expect(values.every((value) => value === values[0])).to.be.true();
+                expect(policy.stats.generates).to.equal(1);
+            });
+
+            it('does not generate for a lookup superseded by set', async () => {
+
+                const rule = {
+                    expiresIn: 1000,
+                    generateTimeout: 1000,
+                    generateFunc: () => ({ gen: 1 })
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+
+                let release;
+                const gate = new Promise((resolve) => {
+
+                    release = resolve;
+                });
+                client.connection.get = async () => {
+
+                    await gate;
+                    return null;
+                };
+
+                const pending = policy.get('test');
+                await Hoek.wait(1);
+
+                await policy.set('test', 'manual', 1000);
+                release();
+
+                expect(await pending).to.equal(null);
+                expect(policy.stats.generates).to.equal(0);
+            });
+
+            it('lets a manual set win over an in-flight generate write', async () => {
+
+                const rule = {
+                    expiresIn: 1000,
+                    generateTimeout: 1000,
+                    generateFunc: () => ({ gen: 1 })
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+
+                const set = client.connection.set;
+                let started;
+                let release;
+
+                const start = new Promise((resolve) => {
+
+                    started = resolve;
+                });
+
+                const gate = new Promise((resolve) => {
+
+                    release = resolve;
+                });
+
+                client.connection.set = function (key, value, ttl) {
+
+                    if (value.gen) {
+                        started();
+                        return gate.then(() => set.call(client.connection, key, value, ttl));
+                    }
+
+                    return set.call(client.connection, key, value, ttl);
+                };
+
+                const pending = policy.get('test');
+                await start;
+
+                const manual = policy.set('test', 'manual', 1000);
+                release();
+
+                await pending;
+                await manual;
+
+                expect(await policy.get('test')).to.equal('manual');
+            });
+
+            it('tracks concurrent generate writes', async () => {
+
+                let gen = 0;
+                let started = 0;
+                let bothStarted;
+                let bothWrites;
+                let releaseGenerate;
+                let releaseWrites;
+
+                const generateGate = new Promise((resolve) => {
+
+                    releaseGenerate = resolve;
+                });
+
+                const writesGate = new Promise((resolve) => {
+
+                    releaseWrites = resolve;
+                });
+
+                const start = new Promise((resolve) => {
+
+                    bothStarted = resolve;
+                });
+
+                const writes = new Promise((resolve) => {
+
+                    bothWrites = resolve;
+                });
+
+                const rule = {
+                    expiresIn: 1000,
+                    staleIn: 10,
+                    staleTimeout: 1,
+                    generateTimeout: 1000,
+                    generateFunc: async (id) => {
+
+                        ++started;
+                        if (started === 2) {
+                            bothStarted();
+                        }
+
+                        await generateGate;
+                        return { gen: ++gen };
+                    }
+                };
+
+                const client = new Catbox.Client(Connection, { partition: 'test-partition' });
+                const policy = new Catbox.Policy(rule, client, 'test-segment');
+
+                await client.start();
+                await policy.set('test', { gen: 0 }, 1000);
+
+                const envelope = client.connection.cache['test-segment'].test;
+                envelope.stored = Date.now() - 50;
+
+                const set = client.connection.set;
+                let writeStarted = 0;
+                client.connection.set = function (key, value, ttl) {
+
+                    if (value.gen) {
+                        ++writeStarted;
+                        if (writeStarted === 2) {
+                            bothWrites();
+                        }
+
+                        return writesGate.then(() => set.call(client.connection, key, value, ttl));
+                    }
+
+                    return set.call(client.connection, key, value, ttl);
+                };
+
+                const first = policy.get('test');
+                await first;
+                const second = policy.get('test');
+
+                await start;
+                releaseGenerate();
+                await writes;
+                releaseWrites();
+
+                await Promise.all([first, second]);
+                await Hoek.wait(1);
+
+                expect((await policy.get('test')).gen).to.be.above(0);
+            });
+
             it('catches errors thrown in generateFunc and passes to all pending requests', async () => {
 
                 const rule = {

@@ -155,9 +155,13 @@ The `Policy` object provides the following methods:
     - `ttl` - a time-to-live **override** value in milliseconds after which the item is
       automatically removed from the cache (or is marked invalid). This should be set to `0` in
       order to use the caching rules configured when creating the `Policy` object.
+    - an in-flight `generateFunc` call for the same `id` is invalidated and will not overwrite the
+      stored value.
     - any errors are thrown.
 - `await drop(id)` - remove the item from cache where:
     - `id` - the unique item identifier (within the policy segment).
+    - an in-flight `generateFunc` call for the same `id` is invalidated and will not repopulate the
+      cache.
     - any errors are thrown.
 - `ttl(created)` - given a `created` timestamp in milliseconds, returns the time-to-live left based
   on the configured rules.
